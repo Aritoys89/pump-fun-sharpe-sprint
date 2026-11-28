@@ -27,15 +27,6 @@
 //     stop. Round trips are short, so the account sits in cash — which
 //     never moves — most of the time, and the hourly marks stay smooth.
 //
-// The pullback universe is small (single digits of mints per day on the dev
-// tape), but the sprint's guardrail only ranks entries that complete round
-// trips on at least 20 distinct mints. So a second FLOW engine supplies
-// breadth: hot, liquid coins (at least 5 SOL of real reserves, at least 20
-// trades in the last ~600 slots) whose recent volume is at least 55% buys
-// and whose price is not collapsing. It trades smaller (0.05 SOL) and
-// faster (take-profit +6%, stop −4.5%, ~1,800-slot time stop) than the
-// pullback engine, and only while a position slot stays in reserve.
-//
 // Stakes are small and uniform (0.08 SOL of the 10 SOL paper account), at
 // most five positions at once, at most three entries per mint with a long
 // cooldown after each exit — breadth across mints (the sprint's guardrail
@@ -112,30 +103,6 @@ const SELL_SLIPPAGE_BPS = 1_200;
 const BRAKE_DRAWDOWN = 0.97;
 const BRAKE_SLOTS = 3_600;
 
-/** Flow engine (breadth): hot, liquid, buy-dominated coins, traded small
- * and fast. Its funnel is ~50x wider than the pullback gates' on the dev
- * tape, which is what the 20-mint guardrail demands. */
-const FLOW_MIN_RESERVE = 5n * LAMPORTS_PER_SOL;
-const FLOW_MIN_AGE_SLOTS = 300;
-const FLOW_WINDOW_SLOTS = 600;
-const FLOW_MIN_TRADES = 20;
-const FLOW_MIN_BUYERS = 4;
-const FLOW_SHARE_SLOTS = 300;
-const FLOW_MIN_BUY_SHARE = 0.58; // buy SOL share of the last window's volume
-const FLOW_MAX_DROP = 0.9; // price still holds 90% of its 300-slot-ago level
-const FLOW_STAKE = 15_000_000n; // 0.015 SOL: breadth costs a bounded bleed
-const FLOW_MIN_STAKE = 11_000_000n;
-const FLOW_TAKE_PROFIT = 1.05;
-const FLOW_STOP_LOSS = 0.96;
-const FLOW_TRAIL_ARM = 1.03;
-const FLOW_TRAIL_GIVEBACK = 0.975;
-const FLOW_MAX_HOLD_SLOTS = 1_200;
-const FLOW_COOLDOWN_SLOTS = 3_600;
-const FLOW_MAX_ENTRIES_PER_MINT = 3;
-/** Flow entries only open while at most this many positions are committed,
- * so the pullback engine always has room. */
-const FLOW_MAX_COMMITTED = 4;
-
 // ---------------------------------------------------------------------------
 // Trackers. The shim keeps reserves and the account; the strategy keeps the
 // tape memory it needs: recent trades per mint, and per-position bookkeeping.
@@ -154,14 +121,12 @@ interface MintTrack {
   ticks: Tick[];
   peakPrice: number; // highest price ever seen on this mint
   entries: number;
-  flowEntries: number;
   lastExitSlot: number; // -1 when the mint was never exited
   qualifiedUntil: number; // slot until which the trend qualification holds
   lastQualSlot: number; // last slot the trend gates were re-checked
 }
 
 interface PositionTrack {
-  profile: 'pullback' | 'flow';
   entryPrice: number; // fill-implied (quote paid / tokens received)
   entrySlot: number;
   peakPrice: number;
@@ -170,11 +135,14 @@ interface PositionTrack {
 const tracks = new Map<string, MintTrack>();
 const positions = new Map<string, PositionTrack>();
 /** Entry prices waiting for their position to appear in the account. */
-const fillPrices = new Map<string, { price: number; slot: number; profile: 'pullback' | 'flow' }>();
+const fillPrices = new Map<string, { price: number; slot: number }>();
 /** client_id -> mint, for the orders this bot sends. */
 const orderMints = new Map<string, string>();
-/** client_id -> exit profile, for the buy orders this bot sends. */
-const orderProfiles = new Map<string, 'pullback' | 'flow'>();
+/** Buys sent and not yet resolved, by client_id and by mint: a mint's
+ * entry budget is spent only when a buy actually fills, and no second buy
+ * is sent while one is in flight. */
+const pendingBuyMints = new Map<string, string>();
+const pendingBuySet = new Set<string>();
 /** Mints with a sell already in flight. */
 const sellInFlight = new Set<string>();
 
@@ -185,7 +153,7 @@ let brakeUntilSlot = -1;
 function track(mint: string): MintTrack {
   let t = tracks.get(mint);
   if (t === undefined) {
-    t = { ticks: [], peakPrice: 0, entries: 0, flowEntries: 0, lastExitSlot: -1, qualifiedUntil: -1, lastQualSlot: -1 };
+    t = { ticks: [], peakPrice: 0, entries: 0, lastExitSlot: -1, qualifiedUntil: -1, lastQualSlot: -1 };
     tracks.set(mint, t);
   }
   return t;
@@ -222,22 +190,18 @@ function recordFills(batch: Batch): void {
   for (const f of batch.fills) {
     const mint = orderMints.get(f.client_id);
     if (mint === undefined) continue; // a harness close, not one of ours
+    if (pendingBuyMints.has(f.client_id)) {
+      pendingBuyMints.delete(f.client_id);
+      pendingBuySet.delete(mint);
+      if (f.status === 'filled') track(mint).entries += 1; // budget spent on fills only
+    }
     if (f.status === 'filled' && f.client_id.startsWith('in-')) {
       const paid = Number(f.quote_lamports);
       const got = Number(f.token_amount);
-      if (got > 0) {
-        fillPrices.set(mint, {
-          price: paid / got,
-          slot: f.slot,
-          profile: orderProfiles.get(f.client_id) ?? 'pullback',
-        });
-      }
+      if (got > 0) fillPrices.set(mint, { price: paid / got, slot: f.slot });
     }
     if (f.client_id.startsWith('out-')) sellInFlight.delete(mint);
-    if (f.status !== 'filled') {
-      orderMints.delete(f.client_id);
-      orderProfiles.delete(f.client_id);
-    }
+    if (f.status !== 'filled') orderMints.delete(f.client_id);
   }
 }
 
@@ -256,7 +220,6 @@ function reconcilePositions(state: BotState): void {
     const fill = fillPrices.get(mint);
     const fallback = curve === undefined ? 0 : priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
     positions.set(mint, {
-      profile: fill !== undefined ? fill.profile : 'pullback',
       entryPrice: fill !== undefined && fill.price > 0 ? fill.price : fallback,
       entrySlot: fill !== undefined ? fill.slot : state.slot,
       peakPrice: fill !== undefined && fill.price > 0 ? fill.price : fallback,
@@ -297,13 +260,11 @@ function decideExits(state: BotState): SellInput[] {
     if (price <= 0 || pos.entryPrice <= 0) continue;
     if (price > pos.peakPrice) pos.peakPrice = price;
     const heldSlots = state.slot - pos.entrySlot;
-    const flow = pos.profile === 'flow';
     const exit =
-      price >= pos.entryPrice * (flow ? FLOW_TAKE_PROFIT : TAKE_PROFIT) ||
-      price <= pos.entryPrice * (flow ? FLOW_STOP_LOSS : STOP_LOSS) ||
-      (pos.peakPrice >= pos.entryPrice * (flow ? FLOW_TRAIL_ARM : TRAIL_ARM) &&
-        price <= pos.peakPrice * (flow ? FLOW_TRAIL_GIVEBACK : TRAIL_GIVEBACK)) ||
-      heldSlots >= (flow ? FLOW_MAX_HOLD_SLOTS : MAX_HOLD_SLOTS);
+      price >= pos.entryPrice * TAKE_PROFIT ||
+      price <= pos.entryPrice * STOP_LOSS ||
+      (pos.peakPrice >= pos.entryPrice * TRAIL_ARM && price <= pos.peakPrice * TRAIL_GIVEBACK) ||
+      heldSlots >= MAX_HOLD_SLOTS;
     if (!exit) continue;
     const id = `out-${++orderSeq}`;
     orderMints.set(id, mint);
@@ -441,31 +402,6 @@ function triggerOk(state: BotState, mint: string, t: MintTrack): boolean {
   return true;
 }
 
-/**
- * Flow trigger: a hot, liquid coin whose recent volume is buy-dominated
- * and whose price is not collapsing. Deliberately coarse — on a 1/16
- * sampled tape, fine-grained statistics over short windows are starved,
- * and simple conditions are the ones that actually fire.
- */
-function flowTriggerOk(state: BotState, mint: string, t: MintTrack): boolean {
-  const curve = state.curves.get(mint);
-  if (curve === undefined || curve.complete || curve.created_slot === null) return false;
-  if (state.slot - curve.created_slot < FLOW_MIN_AGE_SLOTS) return false;
-  if (curve.real_quote_reserves < FLOW_MIN_RESERVE) return false;
-  const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-  if (price <= 0) return false;
-  const base = priceAtOrBefore(t, state.slot - FLOW_SHARE_SLOTS);
-  if (base <= 0 || price < base * FLOW_MAX_DROP) return false; // collapsing
-  const trendBase = priceAtOrBefore(t, state.slot - FLOW_WINDOW_SLOTS);
-  if (trendBase <= 0 || price < trendBase) return false; // no uptrend context
-  const wide = slice(t, state.slot - FLOW_WINDOW_SLOTS);
-  if (wide.trades < FLOW_MIN_TRADES || wide.buyers.size < FLOW_MIN_BUYERS) return false;
-  const recent = slice(t, state.slot - FLOW_SHARE_SLOTS);
-  const total = recent.buySol + recent.sellSol;
-  if (total <= 0 || recent.buySol / total < FLOW_MIN_BUY_SHARE) return false;
-  return true;
-}
-
 function decideEntries(state: BotState, batch: Batch): BuyInput[] {
   const orders: BuyInput[] = [];
   if (state.slot <= brakeUntilSlot) return orders;
@@ -473,12 +409,35 @@ function decideEntries(state: BotState, batch: Batch): BuyInput[] {
   let free = state.freeCashLamports();
   const txFee = state.txFeeLamports();
   let committed = state.committedPositionCount();
-  const ordered = new Set<string>();
 
-  const buy = (mint: string, stake: bigint, profile: 'pullback' | 'flow'): void => {
+  // Only mints that traded in this batch can be candidates: the tape just
+  // proved them alive, and their window stats are fresh.
+  const seen = new Set<string>();
+  for (const e of batch.events) {
+    if (orders.length >= MAX_ENTRIES_PER_BATCH) break;
+    if (e.event !== 'TradeEvent') continue;
+    const mint = e.mint;
+    if (seen.has(mint)) continue;
+    seen.add(mint);
+    if (committed >= caps.max_open_positions) break;
+    if (positions.has(mint) || sellInFlight.has(mint) || pendingBuySet.has(mint)) continue;
+
+    const t = track(mint);
+    refreshQualification(state, mint, t);
+    if (state.slot > t.qualifiedUntil) continue;
+    if (t.entries >= MAX_ENTRIES_PER_MINT) continue;
+    if (t.lastExitSlot >= 0 && state.slot - t.lastExitSlot < COOLDOWN_SLOTS) continue;
+    if (!triggerOk(state, mint, t)) continue;
+
+    const cap = state.maxBuyLamports(mint);
+    const stake = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
+    if (stake < LAMPORTS_PER_SOL / 100n) continue; // under the 0.01 SOL round-trip floor
+    if (free < stake + txFee) continue;
+
     const id = `in-${++orderSeq}`;
     orderMints.set(id, mint);
-    orderProfiles.set(id, profile);
+    pendingBuyMints.set(id, mint);
+    pendingBuySet.add(mint);
     orders.push({
       side: 'buy',
       client_id: id,
@@ -486,57 +445,8 @@ function decideEntries(state: BotState, batch: Batch): BuyInput[] {
       quote_lamports: stake,
       max_slippage_bps: BUY_SLIPPAGE_BPS,
     });
-    ordered.add(mint);
     free -= stake + txFee;
     committed += 1;
-  };
-
-  // Mints that traded in this batch, in tape order: the only candidates,
-  // because the tape just proved them alive and their stats are fresh.
-  const traded: string[] = [];
-  const seen = new Set<string>();
-  for (const e of batch.events) {
-    if (e.event !== 'TradeEvent' || seen.has(e.mint)) continue;
-    seen.add(e.mint);
-    traded.push(e.mint);
-  }
-
-  // Pullback engine first: it is the quality engine and gets first claim
-  // on the five position slots.
-  for (const mint of traded) {
-    if (orders.length >= MAX_ENTRIES_PER_BATCH) break;
-    if (committed >= caps.max_open_positions) break;
-    if (positions.has(mint) || sellInFlight.has(mint)) continue;
-    const t = track(mint);
-    refreshQualification(state, mint, t);
-    if (state.slot > t.qualifiedUntil) continue;
-    if (t.entries >= MAX_ENTRIES_PER_MINT) continue;
-    if (t.lastExitSlot >= 0 && state.slot - t.lastExitSlot < COOLDOWN_SLOTS) continue;
-    if (!triggerOk(state, mint, t)) continue;
-    const cap = state.maxBuyLamports(mint);
-    const stake = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
-    if (stake < LAMPORTS_PER_SOL / 100n) continue; // under the 0.01 SOL round-trip floor
-    if (free < stake + txFee) continue;
-    buy(mint, stake, 'pullback');
-    t.entries += 1;
-  }
-
-  // Flow engine second: breadth for the guardrail, at smaller stakes and
-  // only while a position slot stays in reserve.
-  for (const mint of traded) {
-    if (orders.length >= MAX_ENTRIES_PER_BATCH) break;
-    if (committed > FLOW_MAX_COMMITTED || committed >= caps.max_open_positions) break;
-    if (ordered.has(mint) || positions.has(mint) || sellInFlight.has(mint)) continue;
-    const t = track(mint);
-    if (t.flowEntries >= FLOW_MAX_ENTRIES_PER_MINT) continue;
-    if (t.lastExitSlot >= 0 && state.slot - t.lastExitSlot < FLOW_COOLDOWN_SLOTS) continue;
-    if (!flowTriggerOk(state, mint, t)) continue;
-    const cap = state.maxBuyLamports(mint);
-    const stake = cap < FLOW_STAKE ? cap : FLOW_STAKE;
-    if (stake < FLOW_MIN_STAKE) continue;
-    if (free < stake + txFee) continue;
-    buy(mint, stake, 'flow');
-    t.flowEntries += 1;
   }
   return orders;
 }
