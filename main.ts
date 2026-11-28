@@ -98,7 +98,12 @@ const FILLER_MAX_COMMITTED = 3;
 /** Shared. */
 const MAX_ENTRIES_PER_BATCH = 3;
 const BUY_SLIPPAGE_BPS = 250;
-const SELL_SLIPPAGE_BPS = 1_200;
+/** Rider buys and all exits are sent wide open: a refusal is worse than a
+ * bad fill. A slippage-capped rider buy systematically fills only the
+ * crossings that stall (the runners refuse), and a slippage-capped exit
+ * during a dump just retries lower all the way down. */
+const MARKET_SLIPPAGE_BPS = 10_000;
+const SELL_SLIPPAGE_BPS = 10_000;
 /** Drawdown brake (filler engine only): equity this far under its peak
  * pauses new filler entries for a while. */
 const BRAKE_DRAWDOWN = 0.97;
@@ -407,7 +412,13 @@ function sendBuy(
   orderMints.set(id, mint);
   orderFamily.set(id, family);
   void state;
-  return { side: 'buy', client_id: id, mint, quote_lamports: stake, max_slippage_bps: BUY_SLIPPAGE_BPS };
+  return {
+    side: 'buy',
+    client_id: id,
+    mint,
+    quote_lamports: stake,
+    max_slippage_bps: family === 'rider' ? MARKET_SLIPPAGE_BPS : BUY_SLIPPAGE_BPS,
+  };
 }
 
 /** Rider entries: mints whose reserve crossed the threshold in this batch,
