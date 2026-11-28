@@ -8,25 +8,31 @@ An entry for the [Pump.fun Sharpe Sprint — Cleanest Paper Bot Wins](https://ma
 
 ## Strategy
 
-The Sharpe ratio punishes variance, so Steady Hand trades like a metronome
-instead of a gambler:
+The Sharpe ratio punishes variance, but the tape charges ~3% in fees per
+round trip, so a smooth curve still has to clear a real edge. Two engines
+share the account:
 
-- **Confirmed momentum only.** A curve becomes a candidate only once it is at
-  least ~900 slots old and holds at least 14 SOL of real reserves. Over the
-  rolling ~1,200-slot window it must show at least 14 trades from at least 7
-  distinct buyers, buy volume at least 1.6× sell volume, no single buyer
-  above 45% of buy volume, and a price up 4–45% across the window (rising,
-  but not already vertical).
-- **Small, uniform stakes.** Every entry risks the same ~0.08 SOL of the
-  10 SOL paper account, at most 5 positions at once, at most 3 entries per
-  mint, with a long cooldown after each exit — breadth across 20+ mints
-  instead of conviction in a few.
-- **Mechanical, quick exits.** Take profit at +9%, a stop-loss at −5.5%, a
-  trailing stop that arms at +5% and fires on a 4.5% give-back from the peak,
-  and a hard time stop after ~4,200 slots. The account spends most of its
-  life in cash, which keeps the hourly equity marks smooth.
-- **Drawdown brake.** If marked equity falls 3% below its running peak, new
-  entries pause for ~3,600 slots so a bad patch cannot compound.
+- **Threshold riders (the profit engine).** When a coin's real SOL reserve
+  crosses 32 SOL for the first time, the crossing itself is the signal.
+  Measured on the dev tape, buying that moment and riding with a wide
+  trailing stop averaged strongly positive, while waiting even a minute
+  gave the edge away: the run either continues at once or it was never
+  there. Riders stake 0.12 SOL, take no fixed profit — half the position is
+  banked at +60% to smooth the hourly equity marks, the rest rides a 22%
+  trailing stop with a 25% hard stop underneath.
+- **Pullback fillers (guardrail insurance).** A place only counts with
+  round trips on at least 20 distinct mints, so a second, deliberately
+  tiny strategy keeps the mint count climbing: coins that prove an
+  established uptrend over a ~3,600-slot window (deep and growing reserves,
+  at least 8 distinct buyers, buy flow ahead of sell flow, no single buyer
+  dominating), bought at 0.015 SOL when their price dips at least 3% off an
+  aged peak, stops falling, and starts bouncing with dip buyers absorbing
+  the selling. Exits are tight (+5% take-profit, −3.5% stop, short time
+  stop), so the fillers' expected bleed is a few thousandths of a SOL.
+
+Around both engines: at most 5 open positions, most capital in cash most
+of the time, and a drawdown brake that pauses the filler engine if marked
+equity slips 3% below its running peak.
 
 The bot is fully deterministic: every decision comes from the batch stream
 (slots, reserves, trade events) — no clock, no randomness, no network — so
