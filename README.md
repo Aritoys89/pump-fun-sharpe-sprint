@@ -17,7 +17,7 @@ instead of a gambler:
   distinct buyers, buy volume at least 1.6× sell volume, no single buyer
   above 45% of buy volume, and a price up 4–45% across the window (rising,
   but not already vertical).
-- **Small, uniform stakes.** Every entry risks the same ~0.087 SOL of the
+- **Small, uniform stakes.** Every entry risks the same ~0.065 SOL of the
   10 SOL paper account, at most 5 positions at once, at most 3 entries per
   mint, with a long cooldown after each exit — breadth across 20+ mints
   instead of conviction in a few.

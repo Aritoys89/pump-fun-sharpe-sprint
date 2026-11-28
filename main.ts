@@ -42,32 +42,32 @@ import {
 // dev tape, so 3,600 slots is a little under thirteen minutes).
 // ---------------------------------------------------------------------------
 
-/** Uniform stake per entry: 0.06 SOL against 10 SOL of capital. */
-const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 16n + LAMPORTS_PER_SOL / 400n; // ~0.065 SOL, set cleanly below
+/** Uniform stake per entry: 0.065 SOL against 10 SOL of capital. */
+const STAKE_LAMPORTS = 65_000_000n;
 /** Minimum real SOL reserve before a curve is liquid enough to touch. */
-const MIN_REAL_RESERVE = 16n * LAMPORTS_PER_SOL;
+const MIN_REAL_RESERVE = 10n * LAMPORTS_PER_SOL;
 /** A curve must be at least this old before it can be bought. */
-const MIN_AGE_SLOTS = 1_800;
+const MIN_AGE_SLOTS = 1_200;
 /** Long window: the trend a coin must prove before it is a candidate. */
 const TREND_SLOTS = 3_600;
 /** Ticks are kept a little past the trend window so baselines exist. */
 const TICK_KEEP_SLOTS = 7_200;
 const MAX_TICKS_PER_MINT = 1_500;
 /** Trend gates over the long window. */
-const MIN_TREND_BUYERS = 10;
-const MIN_TREND_FLOW = 1.25; // buy SOL >= 1.25 x sell SOL
+const MIN_TREND_BUYERS = 8;
+const MIN_TREND_FLOW = 1.15; // buy SOL >= 1.15 x sell SOL
 const MAX_BUYER_SHARE = 0.4; // biggest single buyer share of buy volume
-const MIN_RESERVE_GROWTH = 1.05; // real reserves up at least 5% over the window
-const MIN_TREND_RISE = 1.02; // price above its window-start level
-const MAX_TREND_RISE = 1.9; // but not parabolic
+const MIN_RESERVE_GROWTH = 1.02; // real reserves up at least 2% over the window
+const MIN_TREND_RISE = 1.0; // price at or above its window-start level
+const MAX_TREND_RISE = 2.2; // but not parabolic
 const MIN_PEAK_RETAINED = 0.55; // price still holds 55% of its all-time peak
 /** Pullback trigger. */
 const PEAK_WINDOW_SLOTS = 1_800;
-const MIN_DIP = 0.04; // at least 4% below the recent peak
+const MIN_DIP = 0.03; // at least 3% below the recent peak
 const STABLE_SLOTS = 120;
 const MAX_STABLE_FALL = 0.995; // and no longer falling over the last stretch
 const DIP_WINDOW_SLOTS = 300;
-const MIN_DIP_BUY_SHARE = 0.5; // dip buyers at least match dip sellers
+const MIN_DIP_BUY_SHARE = 0.45; // dip buyers nearly match dip sellers
 /** Exit rules, as price ratios against the fill-implied entry price. */
 const TAKE_PROFIT = 1.07;
 const STOP_LOSS = 0.955;
@@ -261,6 +261,9 @@ interface Slice {
   /** Last tick at or before the slice opened: the baseline. */
   basePrice: number;
   baseRealQuote: number;
+  /** True when the baseline is a real pre-window tick; false when the mint
+   * is younger than the window and the baseline is its first tick. */
+  windowBase: boolean;
   /** Highest price inside the slice. */
   peakPrice: number;
 }
@@ -275,6 +278,7 @@ function slice(t: MintTrack, from: number): Slice {
     topBuyerSol: 0,
     basePrice: 0,
     baseRealQuote: 0,
+    windowBase: false,
     peakPrice: 0,
   };
   const perBuyer = new Map<string, number>();
@@ -282,6 +286,7 @@ function slice(t: MintTrack, from: number): Slice {
     if (tick.slot <= from) {
       s.basePrice = tick.price;
       s.baseRealQuote = tick.realQuote;
+      s.windowBase = true;
       continue;
     }
     s.trades += 1;
@@ -295,6 +300,12 @@ function slice(t: MintTrack, from: number): Slice {
     } else {
       s.sellSol += tick.sol;
     }
+  }
+  // A mint younger than the window has no pre-window tick: fall back to its
+  // first tick as the baseline, so youth alone never disqualifies it.
+  if (!s.windowBase && t.ticks.length > 0) {
+    s.basePrice = t.ticks[0]!.price;
+    s.baseRealQuote = t.ticks[0]!.realQuote;
   }
   return s;
 }
@@ -329,13 +340,23 @@ function passesGates(state: BotState, mint: string): bigint | null {
 
   // The trend: deep, growing, broad, upward — over the long window.
   const trend = slice(t, state.slot - TREND_SLOTS);
-  if (trend.basePrice <= 0 || trend.baseRealQuote <= 0) return null; // not enough history
+  if (trend.basePrice <= 0) return null; // no tape history at all
+  if (t.ticks.length === 0 || t.ticks[0]!.slot > state.slot - 600) return null; // too little history
   if (trend.buyers.size < MIN_TREND_BUYERS) return null;
   if (trend.buySol < trend.sellSol * MIN_TREND_FLOW) return null;
   if (trend.buySol > 0 && trend.topBuyerSol / trend.buySol > MAX_BUYER_SHARE) return null;
-  if (Number(curve.real_quote_reserves) < trend.baseRealQuote * MIN_RESERVE_GROWTH) return null;
-  const rise = price / trend.basePrice;
-  if (rise < MIN_TREND_RISE || rise > MAX_TREND_RISE) return null;
+  if (trend.baseRealQuote > 0 && Number(curve.real_quote_reserves) < trend.baseRealQuote * MIN_RESERVE_GROWTH) {
+    return null;
+  }
+  if (trend.windowBase) {
+    const rise = price / trend.basePrice;
+    if (rise < MIN_TREND_RISE || rise > MAX_TREND_RISE) return null;
+  } else {
+    // Young mint, baseline is its birth: instead of a window rise, require
+    // the price to be holding up over the last stretch of its short life.
+    const recentBase = priceAtOrBefore(t, state.slot - 600);
+    if (recentBase <= 0 || price < recentBase) return null;
+  }
 
   // The pullback: off the recent peak, no longer falling, being absorbed.
   const peakSlice = slice(t, state.slot - PEAK_WINDOW_SLOTS);
