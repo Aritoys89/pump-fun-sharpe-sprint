@@ -4,16 +4,21 @@
 // equity returns divided by their sample standard deviation. That flips the
 // usual objective. A single moonshot hour is worth less than six boring,
 // slightly-green hours, and one deep-red hour can erase the whole run. So
-// this bot is built to make the equity curve climb in small, even steps:
+// this bot is built to make the equity curve climb in small, even steps.
 //
-//   * It only buys curves that are already liquid and already moving, with
-//     the buying spread across many wallets (no one-wallet shows).
-//   * Stakes are small and uniform, so no single coin can dent the curve.
-//   * Exits are quick and mechanical: a modest take-profit, a trailing stop
-//     once a trade is comfortably green, a tight stop-loss, and a hard time
-//     stop. Most of the time the account sits in cash, which never moves.
-//   * A drawdown brake pauses new entries after a bad patch, so a losing
-//     streak cannot compound inside one hour.
+// Strategy: buy pullbacks inside established uptrends. A coin first has to
+// prove itself over a long window — real SOL reserves deep and still
+// growing, price clearly above where it was, buying spread across many
+// wallets. Only then, when its price dips off the local peak and the dip is
+// being absorbed by other buyers, does the bot step in. Chasing fresh pumps
+// was tested and rejected: on this tape a coin that has just run hard is
+// more likely to be dumped on than to keep running.
+//
+// Risk is managed the way the metric wants it: small uniform stakes, at
+// most five positions, quick mechanical exits (a modest take-profit, a
+// trailing stop, a tight stop-loss, a hard time stop), and a drawdown brake
+// that pauses entries after a bad patch. Most of the time the account sits
+// in cash, which never moves.
 //
 // Everything is decided from the batch stream alone (slots, reserves, trade
 // events): no clock, no randomness, no environment reads, so the two graded
@@ -30,42 +35,49 @@ import {
   type BuyInput,
   type OrderInput,
   type SellInput,
-  type TradeEventRecord,
 } from './vendor/makefun-bot.ts';
 
 // ---------------------------------------------------------------------------
-// Tuning. Money is lamports (bigint where the shim wants amounts, plain
-// numbers inside the trackers); time is slots (~16,800 slots per hour on the
-// dev tape, so 1,200 slots is a little over four minutes).
+// Tuning. Money is lamports; time is slots (~16,800 slots per hour on the
+// dev tape, so 3,600 slots is a little under thirteen minutes).
 // ---------------------------------------------------------------------------
 
-/** Uniform stake per entry: 0.08 SOL against 10 SOL of capital. */
-const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 12n + LAMPORTS_PER_SOL / 300n; // 0.0866.. -> replaced below
+/** Uniform stake per entry: 0.06 SOL against 10 SOL of capital. */
+const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 16n + LAMPORTS_PER_SOL / 400n; // ~0.065 SOL, set cleanly below
 /** Minimum real SOL reserve before a curve is liquid enough to touch. */
-const MIN_REAL_RESERVE = 14n * LAMPORTS_PER_SOL;
+const MIN_REAL_RESERVE = 16n * LAMPORTS_PER_SOL;
 /** A curve must be at least this old before it can be bought. */
-const MIN_AGE_SLOTS = 900;
-/** Rolling window the entry gates read. */
-const WINDOW_SLOTS = 1_200;
-/** Ticks are kept a little past the window so a baseline price exists. */
-const TICK_KEEP_SLOTS = 2_600;
-/** Entry gates over the window. */
-const MIN_WINDOW_TRADES = 14;
-const MIN_WINDOW_BUYERS = 7;
-const MIN_FLOW_RATIO = 1.6; // buy SOL >= 1.6 x sell SOL
-const MAX_BUYER_SHARE = 0.45; // biggest single buyer share of buy volume
-const MIN_MOMENTUM = 1.04; // price up at least 4% across the window
-const MAX_MOMENTUM = 1.45; // but not up more than 45% (no buying the top)
+const MIN_AGE_SLOTS = 1_800;
+/** Long window: the trend a coin must prove before it is a candidate. */
+const TREND_SLOTS = 3_600;
+/** Ticks are kept a little past the trend window so baselines exist. */
+const TICK_KEEP_SLOTS = 7_200;
+const MAX_TICKS_PER_MINT = 1_500;
+/** Trend gates over the long window. */
+const MIN_TREND_BUYERS = 10;
+const MIN_TREND_FLOW = 1.25; // buy SOL >= 1.25 x sell SOL
+const MAX_BUYER_SHARE = 0.4; // biggest single buyer share of buy volume
+const MIN_RESERVE_GROWTH = 1.05; // real reserves up at least 5% over the window
+const MIN_TREND_RISE = 1.02; // price above its window-start level
+const MAX_TREND_RISE = 1.9; // but not parabolic
+const MIN_PEAK_RETAINED = 0.55; // price still holds 55% of its all-time peak
+/** Pullback trigger. */
+const PEAK_WINDOW_SLOTS = 1_800;
+const MIN_DIP = 0.04; // at least 4% below the recent peak
+const STABLE_SLOTS = 120;
+const MAX_STABLE_FALL = 0.995; // and no longer falling over the last stretch
+const DIP_WINDOW_SLOTS = 300;
+const MIN_DIP_BUY_SHARE = 0.5; // dip buyers at least match dip sellers
 /** Exit rules, as price ratios against the fill-implied entry price. */
-const TAKE_PROFIT = 1.09;
-const STOP_LOSS = 0.945;
-const TRAIL_ARM = 1.05; // trailing stop arms once price is 5% up
-const TRAIL_GIVEBACK = 0.955; // and fires on a 4.5% fall from the peak
-const MAX_HOLD_SLOTS = 4_200;
+const TAKE_PROFIT = 1.07;
+const STOP_LOSS = 0.955;
+const TRAIL_ARM = 1.04; // trailing stop arms once price is 4% up
+const TRAIL_GIVEBACK = 0.965; // and fires on a 3.5% fall from the peak
+const MAX_HOLD_SLOTS = 3_000;
 /** After an exit, a mint rests this long before it can be bought again. */
-const COOLDOWN_SLOTS = 5_400;
+const COOLDOWN_SLOTS = 2_700;
 /** Entries per mint per run: breadth beats repetition (20+ mints needed). */
-const MAX_ENTRIES_PER_MINT = 3;
+const MAX_ENTRIES_PER_MINT = 4;
 /** Entries decided in a single batch. */
 const MAX_ENTRIES_PER_BATCH = 3;
 /** Slippage guards: entries are picky, exits just need to happen. */
@@ -86,10 +98,12 @@ interface Tick {
   sol: number; // lamports, as a float (window sums only)
   user: string;
   price: number; // post-trade virtual quote/token ratio
+  realQuote: number; // post-trade real SOL reserve, lamports as a float
 }
 
 interface MintTrack {
   ticks: Tick[];
+  peakPrice: number; // highest price ever seen on this mint
   entries: number;
   lastExitSlot: number; // -1 when the mint was never exited
 }
@@ -116,7 +130,7 @@ let brakeUntilSlot = -1;
 function track(mint: string): MintTrack {
   let t = tracks.get(mint);
   if (t === undefined) {
-    t = { ticks: [], entries: 0, lastExitSlot: -1 };
+    t = { ticks: [], peakPrice: 0, entries: 0, lastExitSlot: -1 };
     tracks.set(mint, t);
   }
   return t;
@@ -132,20 +146,24 @@ function recordTicks(batch: Batch): void {
   for (const e of batch.events) {
     if (e.event !== 'TradeEvent') continue;
     const t = track(e.mint);
+    const price = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
     t.ticks.push({
       slot: e.slot,
       buy: e.is_buy,
       sol: Number(e.sol_amount),
       user: e.user,
-      price: priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)),
+      price,
+      realQuote: Number(e.real_quote_reserves),
     });
+    if (price > t.peakPrice) t.peakPrice = price;
     const floor = e.slot - TICK_KEEP_SLOTS;
     while (t.ticks.length > 0 && t.ticks[0]!.slot < floor) t.ticks.shift();
+    while (t.ticks.length > MAX_TICKS_PER_MINT) t.ticks.shift();
   }
 }
 
 /** Learn entry prices from our own buy fills as they land. */
-function recordFills(state: BotState, batch: Batch): void {
+function recordFills(batch: Batch): void {
   for (const f of batch.fills) {
     const mint = orderMints.get(f.client_id);
     if (mint === undefined) continue; // a harness close, not one of ours
@@ -157,7 +175,6 @@ function recordFills(state: BotState, batch: Batch): void {
     if (f.client_id.startsWith('out-')) sellInFlight.delete(mint);
     if (f.status !== 'filled') orderMints.delete(f.client_id);
   }
-  void state;
 }
 
 /** Keep the position book in step with the account the shim reports. */
@@ -169,7 +186,7 @@ function reconcilePositions(state: BotState): void {
       track(mint).lastExitSlot = state.slot;
     }
   }
-  for (const [mint, held] of state.positions) {
+  for (const mint of state.positions.keys()) {
     if (positions.has(mint)) continue;
     const curve = state.curves.get(mint);
     const fill = fillPrices.get(mint);
@@ -180,7 +197,6 @@ function reconcilePositions(state: BotState): void {
       peakPrice: fill !== undefined && fill.price > 0 ? fill.price : fallback,
     });
     fillPrices.delete(mint);
-    void held;
   }
 }
 
@@ -215,12 +231,12 @@ function decideExits(state: BotState): SellInput[] {
     const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
     if (price <= 0 || pos.entryPrice <= 0) continue;
     if (price > pos.peakPrice) pos.peakPrice = price;
-    const held_slots = state.slot - pos.entrySlot;
+    const heldSlots = state.slot - pos.entrySlot;
     const exit =
       price >= pos.entryPrice * TAKE_PROFIT ||
       price <= pos.entryPrice * STOP_LOSS ||
       (pos.peakPrice >= pos.entryPrice * TRAIL_ARM && price <= pos.peakPrice * TRAIL_GIVEBACK) ||
-      held_slots >= MAX_HOLD_SLOTS;
+      heldSlots >= MAX_HOLD_SLOTS;
     if (!exit) continue;
     const id = `out-${++orderSeq}`;
     orderMints.set(id, mint);
@@ -236,45 +252,107 @@ function decideExits(state: BotState): SellInput[] {
   return orders;
 }
 
-interface WindowStats {
+interface Slice {
   trades: number;
   buyers: Set<string>;
   buySol: number;
   sellSol: number;
   topBuyerSol: number;
-  basePrice: number; // price at or before the window's start
+  /** Last tick at or before the slice opened: the baseline. */
+  basePrice: number;
+  baseRealQuote: number;
+  /** Highest price inside the slice. */
+  peakPrice: number;
 }
 
-function windowStats(t: MintTrack, now: number): WindowStats | null {
-  const from = now - WINDOW_SLOTS;
-  let trades = 0;
-  let buySol = 0;
-  let sellSol = 0;
-  let topBuyerSol = 0;
-  let basePrice = 0;
-  const buyers = new Set<string>();
+/** Aggregates over the ticks after `from`, with the pre-window tick as base. */
+function slice(t: MintTrack, from: number): Slice {
+  const s: Slice = {
+    trades: 0,
+    buyers: new Set<string>(),
+    buySol: 0,
+    sellSol: 0,
+    topBuyerSol: 0,
+    basePrice: 0,
+    baseRealQuote: 0,
+    peakPrice: 0,
+  };
   const perBuyer = new Map<string, number>();
   for (const tick of t.ticks) {
     if (tick.slot <= from) {
-      basePrice = tick.price; // last price at or before the window opens
+      s.basePrice = tick.price;
+      s.baseRealQuote = tick.realQuote;
       continue;
     }
-    trades += 1;
+    s.trades += 1;
+    if (tick.price > s.peakPrice) s.peakPrice = tick.price;
     if (tick.buy) {
-      buySol += tick.sol;
-      buyers.add(tick.user);
+      s.buySol += tick.sol;
+      s.buyers.add(tick.user);
       const soFar = (perBuyer.get(tick.user) ?? 0) + tick.sol;
       perBuyer.set(tick.user, soFar);
-      if (soFar > topBuyerSol) topBuyerSol = soFar;
+      if (soFar > s.topBuyerSol) s.topBuyerSol = soFar;
     } else {
-      sellSol += tick.sol;
+      s.sellSol += tick.sol;
     }
   }
-  if (basePrice <= 0) return null; // no history deep enough to judge momentum
-  return { trades, buyers, buySol, sellSol, topBuyerSol, basePrice };
+  return s;
 }
 
-/** Entry gates: liquid, broad-based, confirmed-but-not-exhausted momentum. */
+/** The last tick price at or before `slot`, or 0 when there is none. */
+function priceAtOrBefore(t: MintTrack, slot: number): number {
+  let price = 0;
+  for (const tick of t.ticks) {
+    if (tick.slot > slot) break;
+    price = tick.price;
+  }
+  return price;
+}
+
+/**
+ * Entry: an established uptrend, dipped and stabilising.
+ * All gates must hold; each one is there because its absence loses money.
+ */
+function passesGates(state: BotState, mint: string): bigint | null {
+  const curve = state.curves.get(mint);
+  if (curve === undefined || curve.complete || curve.created_slot === null) return null;
+  if (state.slot - curve.created_slot < MIN_AGE_SLOTS) return null;
+  if (curve.real_quote_reserves < MIN_REAL_RESERVE) return null;
+
+  const t = track(mint);
+  if (t.entries >= MAX_ENTRIES_PER_MINT) return null;
+  if (t.lastExitSlot >= 0 && state.slot - t.lastExitSlot < COOLDOWN_SLOTS) return null;
+
+  const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+  if (price <= 0 || t.peakPrice <= 0) return null;
+  if (price < t.peakPrice * MIN_PEAK_RETAINED) return null; // the coin is broken
+
+  // The trend: deep, growing, broad, upward — over the long window.
+  const trend = slice(t, state.slot - TREND_SLOTS);
+  if (trend.basePrice <= 0 || trend.baseRealQuote <= 0) return null; // not enough history
+  if (trend.buyers.size < MIN_TREND_BUYERS) return null;
+  if (trend.buySol < trend.sellSol * MIN_TREND_FLOW) return null;
+  if (trend.buySol > 0 && trend.topBuyerSol / trend.buySol > MAX_BUYER_SHARE) return null;
+  if (Number(curve.real_quote_reserves) < trend.baseRealQuote * MIN_RESERVE_GROWTH) return null;
+  const rise = price / trend.basePrice;
+  if (rise < MIN_TREND_RISE || rise > MAX_TREND_RISE) return null;
+
+  // The pullback: off the recent peak, no longer falling, being absorbed.
+  const peakSlice = slice(t, state.slot - PEAK_WINDOW_SLOTS);
+  if (peakSlice.peakPrice <= 0) return null;
+  if (price > peakSlice.peakPrice * (1 - MIN_DIP)) return null; // no dip, no entry
+  const stableBase = priceAtOrBefore(t, state.slot - STABLE_SLOTS);
+  if (stableBase <= 0 || price < stableBase * MAX_STABLE_FALL) return null; // still falling
+  const dip = slice(t, state.slot - DIP_WINDOW_SLOTS);
+  const dipTotal = dip.buySol + dip.sellSol;
+  if (dipTotal <= 0 || dip.buySol / dipTotal < MIN_DIP_BUY_SHARE) return null;
+
+  const cap = state.maxBuyLamports(mint);
+  const stake = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
+  if (stake < LAMPORTS_PER_SOL / 100n) return null; // under the 0.01 SOL round-trip floor
+  return stake;
+}
+
 function decideEntries(state: BotState, batch: Batch): BuyInput[] {
   const orders: BuyInput[] = [];
   if (state.slot <= brakeUntilSlot) return orders;
@@ -294,31 +372,8 @@ function decideEntries(state: BotState, batch: Batch): BuyInput[] {
     seen.add(mint);
     if (committed >= caps.max_open_positions) break;
     if (positions.has(mint) || sellInFlight.has(mint)) continue;
-
-    const curve = state.curves.get(mint);
-    if (curve === undefined || curve.complete || curve.created_slot === null) continue;
-    if (state.slot - curve.created_slot < MIN_AGE_SLOTS) continue;
-    if (curve.real_quote_reserves < MIN_REAL_RESERVE) continue;
-
-    const t = track(mint);
-    if (t.entries >= MAX_ENTRIES_PER_MINT) continue;
-    if (t.lastExitSlot >= 0 && state.slot - t.lastExitSlot < COOLDOWN_SLOTS) continue;
-
-    const stats = windowStats(t, state.slot);
-    if (stats === null) continue;
-    if (stats.trades < MIN_WINDOW_TRADES) continue;
-    if (stats.buyers.size < MIN_WINDOW_BUYERS) continue;
-    if (stats.buySol < stats.sellSol * MIN_FLOW_RATIO) continue;
-    if (stats.buySol > 0 && stats.topBuyerSol / stats.buySol > MAX_BUYER_SHARE) continue;
-
-    const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-    if (price <= 0) continue;
-    const momentum = price / stats.basePrice;
-    if (momentum < MIN_MOMENTUM || momentum > MAX_MOMENTUM) continue;
-
-    const cap = state.maxBuyLamports(mint);
-    const stake = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
-    if (stake < LAMPORTS_PER_SOL / 100n) continue; // under the 0.01 SOL round-trip floor
+    const stake = passesGates(state, mint);
+    if (stake === null) continue;
     if (free < stake + txFee) continue;
 
     const id = `in-${++orderSeq}`;
@@ -330,7 +385,7 @@ function decideEntries(state: BotState, batch: Batch): BuyInput[] {
       quote_lamports: stake,
       max_slippage_bps: BUY_SLIPPAGE_BPS,
     });
-    t.entries += 1;
+    track(mint).entries += 1;
     free -= stake + txFee;
     committed += 1;
   }
@@ -344,7 +399,7 @@ function pruneTracks(state: BotState): void {
     if (positions.has(mint)) continue;
     const curve = state.curves.get(mint);
     const lastTick = t.ticks.length === 0 ? -1 : t.ticks[t.ticks.length - 1]!.slot;
-    if ((curve !== undefined && curve.complete) || state.slot - lastTick > 30_000) {
+    if ((curve !== undefined && curve.complete) || state.slot - lastTick > 40_000) {
       tracks.delete(mint);
     }
   }
@@ -356,7 +411,7 @@ await runBot({
   },
   onBatch(state, batch) {
     recordTicks(batch);
-    recordFills(state, batch);
+    recordFills(batch);
     reconcilePositions(state);
     updateBrake(state);
     const orders: OrderInput[] = [...decideExits(state), ...decideEntries(state, batch)];
