@@ -121,15 +121,15 @@ const FLOW_WINDOW_SLOTS = 600;
 const FLOW_MIN_TRADES = 20;
 const FLOW_MIN_BUYERS = 4;
 const FLOW_SHARE_SLOTS = 300;
-const FLOW_MIN_BUY_SHARE = 0.55; // buy SOL share of the last window's volume
+const FLOW_MIN_BUY_SHARE = 0.58; // buy SOL share of the last window's volume
 const FLOW_MAX_DROP = 0.9; // price still holds 90% of its 300-slot-ago level
-const FLOW_STAKE = 50_000_000n; // 0.05 SOL
-const FLOW_MIN_STAKE = 30_000_000n;
-const FLOW_TAKE_PROFIT = 1.06;
-const FLOW_STOP_LOSS = 0.955;
-const FLOW_TRAIL_ARM = 1.035;
-const FLOW_TRAIL_GIVEBACK = 0.97;
-const FLOW_MAX_HOLD_SLOTS = 1_800;
+const FLOW_STAKE = 15_000_000n; // 0.015 SOL: breadth costs a bounded bleed
+const FLOW_MIN_STAKE = 11_000_000n;
+const FLOW_TAKE_PROFIT = 1.05;
+const FLOW_STOP_LOSS = 0.96;
+const FLOW_TRAIL_ARM = 1.03;
+const FLOW_TRAIL_GIVEBACK = 0.975;
+const FLOW_MAX_HOLD_SLOTS = 1_200;
 const FLOW_COOLDOWN_SLOTS = 3_600;
 const FLOW_MAX_ENTRIES_PER_MINT = 3;
 /** Flow entries only open while at most this many positions are committed,
@@ -456,6 +456,8 @@ function flowTriggerOk(state: BotState, mint: string, t: MintTrack): boolean {
   if (price <= 0) return false;
   const base = priceAtOrBefore(t, state.slot - FLOW_SHARE_SLOTS);
   if (base <= 0 || price < base * FLOW_MAX_DROP) return false; // collapsing
+  const trendBase = priceAtOrBefore(t, state.slot - FLOW_WINDOW_SLOTS);
+  if (trendBase <= 0 || price < trendBase) return false; // no uptrend context
   const wide = slice(t, state.slot - FLOW_WINDOW_SLOTS);
   if (wide.trades < FLOW_MIN_TRADES || wide.buyers.size < FLOW_MIN_BUYERS) return false;
   const recent = slice(t, state.slot - FLOW_SHARE_SLOTS);
